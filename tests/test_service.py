@@ -41,17 +41,22 @@ class ServiceTests(unittest.TestCase):
             env = dict(os.environ, PORT="18765", OUTPUT_DIR=str(dist), CACHE_DIR=folder + "/cache",
                        ALBUM_URL=";", REFRESH_INTERVAL_SECONDS="0")
             # A deliberately empty token makes the refresh exit before any network access.
-            proc = subprocess.Popen([sys.executable, "tools/run_gallery_service.py"], env=env)
+            log = Path(folder) / "service.log"
+            with log.open("wb") as stream:
+                proc = subprocess.Popen(
+                    [sys.executable, "tools/run_gallery_service.py"], env=env,
+                    stdout=stream, stderr=subprocess.STDOUT,
+                )
             try:
                 for _ in range(80):
-                    self.assertIsNone(proc.poll())
+                    self.assertIsNone(proc.poll(), log.read_text())
                     try:
                         status, headers, body = self.request("/")
                         break
                     except ConnectionError:
                         time.sleep(0.1)
                 else:
-                    self.fail("service did not start")
+                    self.fail(log.read_text())
                 self.assertEqual(status, 200)
                 self.assertIn(b"Shared Album", body)
                 self.assertEqual(headers["Cache-Control"], "no-store")
@@ -64,7 +69,12 @@ class ServiceTests(unittest.TestCase):
                 for path in ("/private.txt", "/album.json.part", "/assets/videos/",
                              "/assets/videos/unfinished.mp4.part", "/assets/videos/link.mp4"):
                     self.assertEqual(self.request(path)[0], 404, path)
-                time.sleep(1)
+                for _ in range(80):
+                    if "[gallery] build exit code: 1" in log.read_text():
+                        break
+                    time.sleep(0.1)
+                else:
+                    self.fail(log.read_text())
                 status, headers, body = self.request("/album.json")
                 self.assertEqual((status, headers["Cache-Control"], json.loads(body)), (200, "no-store", archived))
             finally:
