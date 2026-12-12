@@ -1,8 +1,11 @@
-.git
-__pycache__/
-_build/
-dist/
-*.pyc
-*.pyo
-*.pyd
-
+# Only send the files that the image needs to the builder.
+**
+!requirements.txt
+!site-src/
+!site-src/**
+!tools/
+!tools/**
+!README.md
+**/__pycache__/
+**/*.py[cod]
+**/.env*

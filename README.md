@@ -41,7 +41,7 @@ The `_build/` folder is a local cache for downloaded source files.
 This repo can run as a single container that:
 
 - builds the gallery on startup
-- serves the static site over HTTP
+- serves the static site over HTTP with unprivileged nginx, including byte ranges for video playback
 - refreshes the album on a timer
 - syncs updated frontend files into `/data/dist` whenever a new container image starts
 
@@ -98,3 +98,20 @@ docker compose up -d --build
 Mount `/data` to persistent storage so the generated gallery and cache survive restarts. On Linux, set `PUID` and `PGID` in `.env` to a user that owns `docker-data` so the unprivileged container process can write to it.
 
 When you deploy a newer image, recreate the container from that image. The startup process now rewrites the HTML/CSS/JS shell in `/data/dist` before the album refresh runs, so frontend changes from the image take effect without manually deleting the volume contents. The HTML and manifest are served with `no-store`, and the CSS/JS URLs are versioned for browser cache busting.
+
+### Upgrades and archive safety
+
+The gallery is a public, permanent archive. A refresh preserves existing photos and videos even after they leave the source album. Keep the same `/data` mount across upgrades. Before replacing the container, take a separate backup of the entire volume, including `dist/album.json`, `dist/assets/` and `cache/`. The source album cannot recreate archived items. Never use the production volume for tests.
+
+Recreate the container with the existing environment and volume. Verify the item count, an older archived photo and video seeking. A failed refresh leaves the last complete manifest available. To roll back, recreate the previous image against the same volume.
+
+nginx serves the gallery shell, manifest and generated media only. It runs on the configured container port. If you change `PORT`, match the target port in your Docker mapping. Configure HTTPS, HSTS and browser policies at the public proxy.
+
+### Offline tests
+
+From the project root on Linux, build and test with temporary files and no network or production data.
+
+```sh
+docker build --pull -t gallery-test .
+docker run --rm --network none -v "$PWD/tests:/tests:ro" gallery-test python -m unittest discover -s /tests -v
+```

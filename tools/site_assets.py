@@ -36,9 +36,15 @@ def copy_static_site(output_dir: Path, site_version: str | None = None) -> str:
         VERSION_PLACEHOLDER,
         resolved_version,
     )
-    (output_dir / "index.html").write_text(rendered_index, encoding="utf-8")
 
     for file_name in ("styles.css", "app.js"):
-        shutil.copyfile(source_dir / file_name, output_dir / file_name)
+        destination = output_dir / file_name
+        temporary = output_dir / f"{file_name}.part"
+        shutil.copyfile(source_dir / file_name, temporary)
+        temporary.replace(destination)
+
+    temporary = output_dir / "index.html.part"
+    temporary.write_text(rendered_index, encoding="utf-8")
+    temporary.replace(output_dir / "index.html")
 
     return resolved_version

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import shutil
 import socket
@@ -39,7 +40,10 @@ def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Build a static gallery from a public iCloud Shared Album URL."
     )
-    parser.add_argument("--album-url", required=True, help="Public iCloud Shared Album URL")
+    album_url = os.environ.get("ALBUM_URL", "").strip()
+    parser.add_argument(
+        "--album-url", default=album_url, required=not album_url, help="Public iCloud Shared Album URL"
+    )
     parser.add_argument(
         "--output-dir",
         default="dist",
@@ -739,7 +743,10 @@ def main() -> int:
     manifest = build_manifest(album_data, final_items, skipped_items)
     manifest_path = output_dir / "album.json"
     ensure_parent(manifest_path)
-    manifest_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    # Readers must see either the complete previous archive or the complete refresh.
+    temp_path = manifest_path.with_suffix(".json.part")
+    temp_path.write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    temp_path.replace(manifest_path)
 
     print(f"Site written to {output_dir.resolve()}")
     return 0

@@ -6,12 +6,10 @@ import os
 import signal
 import subprocess
 import sys
-import threading
+import tempfile
+import time
 from datetime import datetime
-from functools import partial
-from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from urllib.parse import urlsplit
 
 from site_assets import copy_static_site
 
@@ -23,7 +21,7 @@ DEFAULT_CACHE_DIR = Path("/data/cache")
 DEFAULT_REFRESH_INTERVAL_SECONDS = 43200
 DEFAULT_PORT = 8585
 DEFAULT_MAX_DOWNLOAD_BYTES = 4 * 1024 * 1024 * 1024
-BUILD_LOCK = threading.Lock()
+NGINX_CONFIG = APP_ROOT / "tools" / "nginx.conf"
 
 
 def env_int(name: str, default: int) -> int:
@@ -45,28 +43,7 @@ def redact_album_url(value: str) -> str:
     return f"sha256:{digest}"
 
 
-class GalleryRequestHandler(SimpleHTTPRequestHandler):
-    def list_directory(self, path: str) -> None:
-        self.send_error(404, "Not found")
-        return None
-
-    def end_headers(self) -> None:
-        request_path = urlsplit(self.path).path or "/"
-        normalized_path = "/index.html" if request_path == "/" else request_path
-
-        if normalized_path.endswith(".html") or normalized_path == "/album.json":
-            self.send_header("Cache-Control", "no-store")
-        elif normalized_path in ("/app.js", "/styles.css"):
-            self.send_header("Cache-Control", "public, max-age=31536000, immutable")
-
-        super().end_headers()
-
-
 def build_command() -> list[str]:
-    album_url = os.environ.get("ALBUM_URL", "").strip()
-    if not album_url:
-        raise RuntimeError("ALBUM_URL is required.")
-
     output_dir = env_path("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
     cache_dir = env_path("CACHE_DIR", DEFAULT_CACHE_DIR)
     workers = env_int("WORKERS", 8)
@@ -76,8 +53,6 @@ def build_command() -> list[str]:
     command = [
         sys.executable,
         str(BUILD_SCRIPT),
-        "--album-url",
-        album_url,
         "--output-dir",
         str(output_dir),
         "--cache-dir",
@@ -149,74 +124,75 @@ def prepare_site_for_serving(output_dir: Path, cache_dir: Path) -> None:
         )
 
 
-def run_build() -> bool:
-    output_dir = env_path("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
-    cache_dir = env_path("CACHE_DIR", DEFAULT_CACHE_DIR)
-    with BUILD_LOCK:
-        command = build_command()
-        album_label = redact_album_url(os.environ.get("ALBUM_URL", "").strip())
-        prepare_site_for_serving(output_dir, cache_dir)
-
-        print(
-            f"[gallery] running build for album {album_label} into {output_dir}",
-            flush=True,
-        )
-        result = subprocess.run(command, cwd=APP_ROOT, check=False)
-        print(f"[gallery] build exit code: {result.returncode}", flush=True)
-        if result.returncode != 0 and read_manifest_status(output_dir) == "building":
-            write_status_manifest(
-                output_dir,
-                "error",
-                "The gallery build failed. Check the container logs for details.",
-            )
-        return result.returncode == 0
-
-
-def refresh_loop(stop_event: threading.Event) -> None:
-    interval = env_int("REFRESH_INTERVAL_SECONDS", DEFAULT_REFRESH_INTERVAL_SECONDS)
-    if interval <= 0:
-        print("[gallery] periodic refresh disabled", flush=True)
-        return
-
-    print(f"[gallery] refresh interval: {interval} seconds", flush=True)
-    while not stop_event.wait(interval):
-        print("[gallery] starting scheduled refresh", flush=True)
-        run_build()
+def stop_process(process: subprocess.Popen) -> None:
+    if process.poll() is None:
+        process.terminate()
+        try:
+            process.wait(timeout=3)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
 
 
 def main() -> int:
-    output_dir = env_path("OUTPUT_DIR", DEFAULT_OUTPUT_DIR)
+    output_dir = env_path("OUTPUT_DIR", DEFAULT_OUTPUT_DIR).resolve()
     cache_dir = env_path("CACHE_DIR", DEFAULT_CACHE_DIR)
     port = env_int("PORT", DEFAULT_PORT)
-
-    stop_event = threading.Event()
-
-    def handle_signal(signum: int, _frame: object) -> None:
-        print(f"[gallery] received signal {signum}, shutting down", flush=True)
-        stop_event.set()
-        server.shutdown()
-
+    interval = env_int("REFRESH_INTERVAL_SECONDS", DEFAULT_REFRESH_INTERVAL_SECONDS)
+    if not 1 <= port <= 65535:
+        raise ValueError("Invalid PORT")
     prepare_site_for_serving(output_dir, cache_dir)
 
-    handler_class = partial(GalleryRequestHandler, directory=str(output_dir))
-    server = ThreadingHTTPServer(("0.0.0.0", port), handler_class)
+    stopping = False
+
+    def handle_signal(_signum: int, _frame: object) -> None:
+        nonlocal stopping
+        stopping = True
 
     signal.signal(signal.SIGTERM, handle_signal)
     signal.signal(signal.SIGINT, handle_signal)
 
-    initial_build_thread = threading.Thread(target=run_build, daemon=True)
-    initial_build_thread.start()
+    with tempfile.TemporaryDirectory() as config_dir:
+        config = Path(config_dir) / "nginx.conf"
+        template = NGINX_CONFIG.read_text(encoding="utf-8")
+        config.write_text(template.replace("__PORT__", str(port)), encoding="utf-8")
+        server = subprocess.Popen(
+            ["nginx", "-e", "stderr", "-p", f"{output_dir}/", "-c", str(config)],
+            env={"PATH": os.environ["PATH"]},
+        )
+        builder = None
+        next_build = time.monotonic()
+        try:
+            print(f"[gallery] serving {output_dir} on port {port}", flush=True)
+            while not stopping:
+                if server.poll() is not None:
+                    print(f"[gallery] nginx exited unexpectedly: {server.returncode}", flush=True)
+                    return 1
 
-    refresh_thread = threading.Thread(target=refresh_loop, args=(stop_event,), daemon=True)
-    refresh_thread.start()
+                if builder is not None and builder.poll() is not None:
+                    print(f"[gallery] build exit code: {builder.returncode}", flush=True)
+                    if builder.returncode and read_manifest_status(output_dir) == "building":
+                        write_status_manifest(
+                            output_dir, "error", "The gallery build failed. Check the container logs for details."
+                        )
+                    builder = None
+                    next_build = time.monotonic() + interval if interval > 0 else None
 
-    print(f"[gallery] serving {output_dir} on port {port}", flush=True)
-    try:
-        server.serve_forever()
-    finally:
-        stop_event.set()
-        server.server_close()
-
+                if builder is None and next_build is not None and time.monotonic() >= next_build:
+                    album_url = os.environ.get("ALBUM_URL", "").strip()
+                    if album_url:
+                        print(f"[gallery] building album {redact_album_url(album_url)}", flush=True)
+                        builder = subprocess.Popen(build_command(), cwd=APP_ROOT)
+                    else:
+                        print("[gallery] ALBUM_URL missing, serving existing archive only", flush=True)
+                        if read_manifest_status(output_dir) == "building":
+                            write_status_manifest(output_dir, "error", "The gallery has not been configured.")
+                        next_build = None
+                time.sleep(0.5)
+        finally:
+            if builder is not None:
+                stop_process(builder)
+            stop_process(server)
     return 0
 
 
