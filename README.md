@@ -99,6 +99,12 @@ Mount `/data` to persistent storage so the generated gallery and cache survive r
 
 When you deploy a newer image, recreate the container from that image. The startup process now rewrites the HTML/CSS/JS shell in `/data/dist` before the album refresh runs, so frontend changes from the image take effect without manually deleting the volume contents. The HTML and manifest are served with `no-store`, and the CSS/JS URLs are versioned for browser cache busting.
 
+### iCloud timeouts
+
+The builder makes up to three attempts per album metadata or media URL request when iCloud times out, drops a connection or returns HTTP 408, 502, 503 or 504. The read timeouts are 60, 120 and 180 seconds. It waits 5 seconds before the second attempt and 20 seconds before the third.
+
+After three temporary failures, the builder exits with code 75 and leaves the last published index available. The container retries the sync after 5 minutes, then 15 minutes, then hourly. A shorter configured refresh interval takes precedence. Success restores the regular schedule. Setting `REFRESH_INTERVAL_SECONDS` to zero disables scheduled syncs, including these follow-up attempts.
+
 ### Upgrades and archive safety
 
 The gallery is a public, permanent archive. A refresh preserves existing photos and videos even after they leave the source album. Keep the same `/data` mount across upgrades. Before replacing the container, take a separate backup of the entire volume, including `dist/album.json`, `dist/assets/` and `cache/`. The source album cannot recreate archived items. Never use the production volume for tests.

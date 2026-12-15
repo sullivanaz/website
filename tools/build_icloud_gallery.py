@@ -9,15 +9,18 @@ import re
 import shutil
 import socket
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime
+from http.client import IncompleteRead
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 from PIL import Image, ImageOps, UnidentifiedImageError
+from refresh_policy import TEMPORARY_FAILURE
 from site_assets import copy_static_site
 
 
@@ -154,11 +157,28 @@ def build_safe_asset_url(meta: dict[str, Any]) -> str:
     return urlunsplit(("https", netloc, parsed_path.path, parsed_path.query, ""))
 
 
+class TemporaryICloudError(Exception):
+    """An iCloud metadata request failed temporarily."""
+
+
+def read_metadata(request: Request, timeout: int) -> dict[str, Any]:
+    try:
+        with urlopen(request, timeout=timeout) as response:
+            return json.load(response)
+    except HTTPError as error:
+        with error:
+            if error.code in (408, 502, 503, 504):
+                raise TemporaryICloudError(f"HTTP {error.code}") from None
+            # iCloud can return the album's assigned server in an HTTP error body.
+            if error.fp is None:
+                raise
+            return json.load(error.fp)
+
+
 def post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
-    body = json.dumps(payload).encode("utf-8")
     request = Request(
         url,
-        data=body,
+        data=json.dumps(payload).encode("utf-8"),
         headers={
             "Content-Type": "application/json",
             "Accept": "application/json",
@@ -166,13 +186,23 @@ def post_json(url: str, payload: dict[str, Any]) -> dict[str, Any]:
         },
         method="POST",
     )
-    try:
-        with urlopen(request, timeout=REQUEST_TIMEOUT) as response:
-            return json.load(response)
-    except HTTPError as error:
-        if error.fp is None:
-            raise
-        return json.load(error.fp)
+    # These iCloud POSTs only look up metadata and media URLs.
+    delays = (5, 20)
+    attempts = len(delays) + 1
+    for attempt in range(1, attempts + 1):
+        try:
+            return read_metadata(request, timeout=REQUEST_TIMEOUT * attempt)
+        except (TimeoutError, ConnectionError, IncompleteRead, URLError, TemporaryICloudError) as error:
+            reason = error.reason if isinstance(error, URLError) else error
+            if isinstance(error, URLError) and not isinstance(reason, (TimeoutError, ConnectionError)):
+                raise
+            label = str(error) if isinstance(error, TemporaryICloudError) else type(reason).__name__
+            print(f"[gallery] iCloud metadata request {attempt}/{attempts} failed ({label})", flush=True)
+            if attempt == attempts:
+                raise TemporaryICloudError("iCloud metadata unavailable after retries") from None
+            delay = delays[attempt - 1]
+            print(f"[gallery] retrying request in {delay}s", flush=True)
+            time.sleep(delay)
 
 
 def download_file(url: str, destination: Path, max_download_bytes: int) -> None:
@@ -679,7 +709,7 @@ def fetch_album(token: str) -> tuple[str, dict[str, Any]]:
     return DEFAULT_SHARED_HOST, initial
 
 
-def main() -> int:
+def build_gallery() -> int:
     args = parse_args()
     token = parse_album_token(args.album_url)
     output_dir = Path(args.output_dir)
@@ -750,6 +780,14 @@ def main() -> int:
 
     print(f"Site written to {output_dir.resolve()}")
     return 0
+
+
+def main() -> int:
+    try:
+        return build_gallery()
+    except TemporaryICloudError as error:
+        print(f"[gallery] {error}. No new gallery index published.", flush=True)
+        return TEMPORARY_FAILURE
 
 
 if __name__ == "__main__":

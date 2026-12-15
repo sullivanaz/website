@@ -11,6 +11,7 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from refresh_policy import next_refresh
 from site_assets import copy_static_site
 
 
@@ -161,6 +162,7 @@ def main() -> int:
             env={"PATH": os.environ["PATH"]},
         )
         builder = None
+        failures = 0
         next_build = time.monotonic()
         try:
             print(f"[gallery] serving {output_dir} on port {port}", flush=True)
@@ -175,8 +177,11 @@ def main() -> int:
                         write_status_manifest(
                             output_dir, "error", "The gallery build failed. Check the container logs for details."
                         )
+                    delay, failures = next_refresh(interval, builder.returncode, failures)
                     builder = None
-                    next_build = time.monotonic() + interval if interval > 0 else None
+                    next_build = time.monotonic() + delay if delay is not None else None
+                    if failures:
+                        print(f"[gallery] temporary iCloud failure, retrying sync in {delay}s", flush=True)
 
                 if builder is None and next_build is not None and time.monotonic() >= next_build:
                     album_url = os.environ.get("ALBUM_URL", "").strip()
